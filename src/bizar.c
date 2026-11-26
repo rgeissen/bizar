@@ -105,6 +105,11 @@ typedef struct {
      * increment, sub phase, gate) are filled in every sample. */
     sf_engine_voice_t osc1;
     sf_engine_voice_t osc2;
+    /* Modulation, live: what this voice's last tick made of the knobs that
+     * value[] does not hold in their own units (the cutoff 0..1 before its
+     * map to Hz, the pitch offsets in semitones and the bend ratio, the
+     * output, filter FM and envelope amount); read by get_param("live_mod") */
+    float live_cutoff, live_pitch1, live_pitch2, live_bend, live_output, live_fm, live_env_amount;
 } sf_voice_ctl_t;
 
 /* A one-pass index of a JSON object's top-level keys, so a state load looks
@@ -259,6 +264,9 @@ typedef struct {
     /* This block's routes into each slot's Time, Intensity and Amount, which
      * the EQs read as band gains or frequency, gain and width. */
     float fx_route[SF_FX_SLOTS][3];
+    /* Modulation, live: each slot's Amount, Time (ms) and Intensity as the
+     * newest voice's routes set them this block; read by live_mod */
+    float live_fx_mix[SF_FX_SLOTS], live_fx_time[SF_FX_SLOTS], live_fx_feedback[SF_FX_SLOTS];
     sf_effect_state_t fx_state;
     float bend_ratio[16];
     float bend_raw[16];
@@ -3259,9 +3267,46 @@ static int format_mod_matrix_items(const sf_instance_t *inst, char *buf, int buf
     return written;
 }
 
+/* get_param("live_mod"): where the sound has its modulated controls now, the
+ * newest sounding voice's (the ramped values the audio path reads, value[],
+ * and what its last tick kept) and the effects', in the parameters' own
+ * units; {} while no voice sounds. Reads only: no lock, no allocation. */
+static int live_mod(const sf_instance_t *inst, char *buf, int buf_len) {
+    int lead = -1;
+    for (int i = 0; i < SF_MAX_VOICES; ++i) {
+        const sf_voice_t *v = &inst->voices[i];
+        const sf_voice_ctl_t *c = &inst->voice_ctl[i];
+        if (!v->active || !c->valid || c->age != v->age) continue; /* not ticked for this note yet */
+        if (lead < 0 || v->age > inst->voices[lead].age) lead = i;
+    }
+    if (lead < 0) return snprintf(buf, (size_t)buf_len, "{}");
+    const sf_voice_ctl_t *c = &inst->voice_ctl[lead];
+    const float *v = c->value;
+    /* the oscillators' tune: the knob, the pitch routes and LFO 1, the bend */
+    float bend = c->live_bend > 0.0f ? 12.0f * log2f(c->live_bend) : 0.0f;
+    float tune1 = sf_clampf(inst->osc1_tune + c->live_pitch1 + bend, -48.5f, 48.5f);
+    float tune2 = sf_clampf(inst->osc2_tune + c->live_pitch2 + bend, -48.5f, 48.5f);
+    return snprintf(buf, (size_t)buf_len,
+        "{\"cutoff\":%.4f,\"resonance\":%.4f,\"osc1_wave\":%.4f,\"osc1_timbre\":%.4f,\"osc1_shape\":%.4f,"
+        "\"osc1_level\":%.4f,\"osc2_wave\":%.4f,\"osc2_timbre\":%.4f,\"osc2_shape\":%.4f,\"osc2_level\":%.4f,"
+        "\"osc1_tune\":%.3f,\"osc2_tune\":%.3f,\"filter_fm\":%.4f,\"filter_env\":%.4f,\"output\":%.4f,"
+        "\"fx1_mix\":%.4f,\"fx1_time\":%.2f,\"fx1_feedback\":%.4f,\"fx2_mix\":%.4f,\"fx2_time\":%.2f,"
+        "\"fx2_feedback\":%.4f,\"fx3_mix\":%.4f,\"fx3_time\":%.2f,\"fx3_feedback\":%.4f}",
+        (double)c->live_cutoff, (double)v[CTL_RES], (double)v[CTL_WAVE1], (double)v[CTL_TIMBRE1],
+        (double)v[CTL_SHAPE1], (double)v[CTL_LEVEL1], (double)v[CTL_WAVE2], (double)v[CTL_TIMBRE2],
+        (double)v[CTL_SHAPE2], (double)v[CTL_LEVEL2], (double)tune1, (double)tune2, (double)c->live_fm,
+        (double)c->live_env_amount, (double)c->live_output,
+        (double)inst->live_fx_mix[0], (double)inst->live_fx_time[0], (double)inst->live_fx_feedback[0],
+        (double)inst->live_fx_mix[1], (double)inst->live_fx_time[1], (double)inst->live_fx_feedback[1],
+        (double)inst->live_fx_mix[2], (double)inst->live_fx_time[2], (double)inst->live_fx_feedback[2]);
+}
+
 static int sf_get_param(void *instance, const char *key, char *buf, int buf_len) {
     sf_instance_t *inst = (sf_instance_t *)instance;
     if (!inst || !key || !buf || buf_len < 1) return -1;
+    /* Modulation, live: the newest voice's modulated controls and the
+     * effects', in their own units; {} while nothing sounds */
+    if (strcmp(key, "live_mod") == 0) return live_mod(inst, buf, buf_len);
     if (strcmp(key, "chain_params") == 0) {
         int n = format_chain_params(inst, buf, buf_len);
         if (n < 0) return n;
@@ -4023,6 +4068,9 @@ static void sf_render_block(void *instance, int16_t *out, int frames) {
                                                        fx.dest[DEST_FX1_AMOUNT + slot * 3]);
                 for (int k = 0; k < 3; ++k)
                     inst->fx_route[slot][k] = fx.dest[DEST_FX1_TIME + slot * 3 + k];
+                inst->live_fx_mix[slot] = fx_mix_voice[slot]; /* live_mod */
+                inst->live_fx_time[slot] = fx_time_voice[slot];
+                inst->live_fx_feedback[slot] = fx_feedback_voice[slot];
             }
         }
     }
@@ -4253,12 +4301,19 @@ static void sf_render_block(void *instance, int16_t *out, int frames) {
                  * As on MiniFreak V, the modulated position stops at the knob's
                  * ends. */
                 float cutoff_pos = sf_clampf(sm_cur[SM_CUT] + modulation, 0.0f, 1.0f);
+                /* live_mod: the tick's controls in their knobs' units */
+                ctl->live_cutoff = cutoff_pos;
+                ctl->live_pitch1 = pitch1;
+                ctl->live_pitch2 = pitch2;
+                ctl->live_bend = bend_ratio;
+                ctl->live_env_amount = env_amount;
                 float mod_cutoff = SF_CUTOFF_MIN_HZ * octave_ratio_approx(cutoff_pos * 9.813781f);
                 target[CTL_FILTER_G] = fast_svf_g(mod_cutoff);
                 target[CTL_FILTER_W] = fast_svf_w(mod_cutoff);
                 {
                     float fm = sf_clampf(sm_cur[SM_FM] + routes.dest[DEST_FILTER_FM], -1.0f, 1.0f);
                     target[CTL_FM] = fm * fabsf(fm);
+                    ctl->live_fm = fm; /* live_mod */
                 }
 
                 float vel_amp = 1.0f - inst->vel_vca * (1.0f - voice->velocity);
@@ -4266,6 +4321,7 @@ static void sf_render_block(void *instance, int16_t *out, int frames) {
                  * fully open. */
                 float vca = sf_clampf(1.0f + routes.dest[DEST_VCA], 0.0f, 1.0f);
                 float voice_output = sf_clampf(sm_cur[SM_OUT] + routes.dest[DEST_OUTPUT], 0.0f, 1.0f);
+                ctl->live_output = voice_output; /* live_mod */
                 target[CTL_AMP] = vel_amp * vca * voice_output;
 
                 if (fresh) {
